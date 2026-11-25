@@ -67,14 +67,16 @@ func (p *confirmedPublisher) wait(n int) error {
 	}
 
 	select {
-	case returned := <-p.returns:
-		return fmt.Errorf(
-			"message was not routed: code=%d text=%s exchange=%s routing_key=%s",
-			returned.ReplyCode,
-			returned.ReplyText,
-			returned.Exchange,
-			returned.RoutingKey,
-		)
+	case returned, ok := <-p.returns:
+		if ok {
+			return fmt.Errorf(
+				"message was not routed: code=%d text=%s exchange=%s routing_key=%s",
+				returned.ReplyCode,
+				returned.ReplyText,
+				returned.Exchange,
+				returned.RoutingKey,
+			)
+		}
 	default:
 	}
 
