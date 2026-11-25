@@ -44,6 +44,20 @@ func (p *ExampleJobPublisher) Publish(id int) error {
 	return nil
 }
 
+// PublishMany pushes all jobs over one connection, which is much faster than Push in a loop
+func (p *ExampleJobPublisher) PublishMany(ids []int) error {
+	jobs := make([]any, 0, len(ids))
+	for _, id := range ids {
+		jobs = append(jobs, ExampleJob{ID: id, UserId: 111})
+	}
+
+	if err := p.pusher.PushMany(jobs...); err != nil {
+		return errors.WithStack(err)
+	}
+
+	return nil
+}
+
 type ExampleConsumer struct {
 	rmqc.AbstractConsumer[ExampleJob]
 }

@@ -8,15 +8,30 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-func publish(channel *amqp.Channel, body []byte, exchange, key string, headers amqp.Table) error {
+type confirmedPublisher struct {
+	channel  *amqp.Channel
+	window   int
+	returns  chan amqp.Return
+	confirms chan amqp.Confirmation
+}
+
+func newConfirmedPublisher(channel *amqp.Channel, window int) (*confirmedPublisher, error) {
 	if err := channel.Confirm(false); err != nil {
-		return errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 
-	returns := channel.NotifyReturn(make(chan amqp.Return, 1))
-	confirms := channel.NotifyPublish(make(chan amqp.Confirmation, 1))
+	p := &confirmedPublisher{
+		channel:  channel,
+		window:   window,
+		returns:  channel.NotifyReturn(make(chan amqp.Return, window)),
+		confirms: channel.NotifyPublish(make(chan amqp.Confirmation, window)),
+	}
 
-	err := channel.Publish(
+	return p, nil
+}
+
+func (p *confirmedPublisher) send(body []byte, exchange, key string, headers amqp.Table) error {
+	err := p.channel.Publish(
 		exchange,
 		key,
 		true,
@@ -29,21 +44,30 @@ func publish(channel *amqp.Channel, body []byte, exchange, key string, headers a
 			Headers:      headers,
 		},
 	)
-	if err != nil {
-		return errors.WithStack(err)
+
+	return errors.WithStack(err)
+}
+
+func (p *confirmedPublisher) wait(n int) error {
+	nacked := 0
+
+	for range n {
+		confirmation, ok := <-p.confirms
+		if !ok {
+			return errors.New("publisher confirmation channel closed")
+		}
+
+		if !confirmation.Ack {
+			nacked++
+		}
 	}
 
-	confirmation, ok := <-confirms
-	if !ok {
-		return errors.New("publisher confirmation channel closed")
-	}
-
-	if !confirmation.Ack {
-		return errors.New("RabbitMQ negatively acknowledged publication")
+	if nacked > 0 {
+		return errors.Errorf("RabbitMQ negatively acknowledged %d of %d publications", nacked, n)
 	}
 
 	select {
-	case returned := <-returns:
+	case returned := <-p.returns:
 		return fmt.Errorf(
 			"message was not routed: code=%d text=%s exchange=%s routing_key=%s",
 			returned.ReplyCode,
@@ -55,4 +79,17 @@ func publish(channel *amqp.Channel, body []byte, exchange, key string, headers a
 	}
 
 	return nil
+}
+
+func publish(channel *amqp.Channel, body []byte, exchange, key string, headers amqp.Table) error {
+	p, err := newConfirmedPublisher(channel, 1)
+	if err != nil {
+		return err
+	}
+
+	if err = p.send(body, exchange, key, headers); err != nil {
+		return err
+	}
+
+	return p.wait(1)
 }

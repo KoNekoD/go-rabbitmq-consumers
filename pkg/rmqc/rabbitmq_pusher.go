@@ -154,7 +154,17 @@ func NewPusher(dsn string, options ...PusherOption) Pusher {
 	return c
 }
 
+const pushManyWindow = 1000
+
 func (c *Pusher) Push(job any) error {
+	return c.PushMany(job)
+}
+
+func (c *Pusher) PushMany(jobs ...any) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+
 	connection, err := amqp.Dial(c.dsn)
 	if err != nil {
 		return errors.WithStack(err)
@@ -211,14 +221,32 @@ func (c *Pusher) Push(job any) error {
 		return errors.WithStack(err)
 	}
 
-	body, err := json.Marshal(job)
+	publisher, err := newConfirmedPublisher(channel, min(len(jobs), pushManyWindow))
 	if err != nil {
-		return errors.Wrap(err, "failed to marshal job")
+		return errors.WithStack(err)
 	}
 
-	err = publish(channel, body, c.exchangeName, c.queueBindKey, nil)
-	if err != nil {
-		return errors.Wrap(err, "failed to publish job")
+	sent := 0
+
+	for i, job := range jobs {
+		body, err := json.Marshal(job)
+		if err != nil {
+			return errors.Wrapf(err, "failed to marshal job %d", i)
+		}
+
+		if err = publisher.send(body, c.exchangeName, c.queueBindKey, nil); err != nil {
+			return errors.Wrapf(err, "failed to publish job %d", i)
+		}
+
+		sent++
+
+		if sent == publisher.window || i == len(jobs)-1 {
+			if err = publisher.wait(sent); err != nil {
+				return errors.Wrapf(err, "failed to publish jobs %d-%d", i-sent+1, i)
+			}
+
+			sent = 0
+		}
 	}
 
 	return nil
