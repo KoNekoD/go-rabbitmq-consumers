@@ -32,7 +32,10 @@ func unwrapQueueFromDSN(dsn string) (cleanDsn, queueName string) {
 	return dsn, queueName
 }
 
-const retryAttemptHeader = "x-retry-attempt"
+const (
+	retryAttemptHeader  = "x-retry-attempt"
+	firstFailedAtHeader = "x-first-failed-at"
+)
 
 func getRetryAttempt(headers amqp.Table) int {
 	if headers == nil {
@@ -62,14 +65,28 @@ func getRetryAttempt(headers amqp.Table) int {
 	return 0
 }
 
-func headersWithRetryAttempt(original amqp.Table, attempt int) amqp.Table {
-	headers := make(amqp.Table, len(original)+1)
+func getFirstFailedAt(headers amqp.Table, now time.Time) time.Time {
+	ms, ok := headers[firstFailedAtHeader].(int64)
+	if !ok {
+		return now
+	}
+
+	return time.UnixMilli(ms)
+}
+
+func isRetryExpired(firstFailedAt, now time.Time, maxRetryDuration time.Duration) bool {
+	return maxRetryDuration > 0 && now.Sub(firstFailedAt) >= maxRetryDuration
+}
+
+func headersWithRetry(original amqp.Table, attempt int, firstFailedAt time.Time) amqp.Table {
+	headers := make(amqp.Table, len(original)+2)
 
 	for k, v := range original {
 		headers[k] = v
 	}
 
 	headers[retryAttemptHeader] = int32(attempt)
+	headers[firstFailedAtHeader] = firstFailedAt.UnixMilli()
 
 	return headers
 }

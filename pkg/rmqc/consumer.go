@@ -55,10 +55,11 @@ type AbstractConsumer[JobType any] struct {
 	stopOnce   *sync.Once
 	stopNeeded chan struct{}
 
-	baseDelay      time.Duration
-	maxDelay       time.Duration
-	delayPublisher *DelayPublisher
-	logger         *zap.Logger
+	baseDelay        time.Duration
+	maxDelay         time.Duration
+	maxRetryDuration time.Duration
+	delayPublisher   *DelayPublisher
+	logger           *zap.Logger
 }
 
 type NewOption[JobType any] func(*AbstractConsumer[JobType])
@@ -201,6 +202,12 @@ func WithQosGlobal[JobType any](qosGlobal bool) NewOption[JobType] {
 	}
 }
 
+func WithMaxRetryDuration[JobType any](maxRetryDuration time.Duration) NewOption[JobType] {
+	return func(c *AbstractConsumer[JobType]) {
+		c.maxRetryDuration = maxRetryDuration
+	}
+}
+
 func WithLogger[JobType any](logger *zap.Logger) NewOption[JobType] {
 	return func(c *AbstractConsumer[JobType]) {
 		c.logger = logger
@@ -214,20 +221,21 @@ func NewAbstractConsumer[JobType any](
 	cleanDsn, queueName := unwrapQueueFromDSN(dsn)
 
 	c := &AbstractConsumer[JobType]{
-		dsn:             cleanDsn,
-		exchangeName:    queueName,
-		exchangeKind:    ExchangeFanout,
-		queueName:       queueName,
-		consumerTag:     queueName,
-		prefetchCount:   1,
-		stopNeeded:      make(chan struct{}, 1),
-		stopOnce:        &sync.Once{},
-		baseDelay:       5 * time.Second,
-		maxDelay:        10 * time.Minute,
-		delayPublisher:  NewDelayPublisher(cleanDsn),
-		exchangeDurable: true,
-		queueDurable:    true,
-		logger:          zap.Must(zap.NewDevelopment()),
+		dsn:              cleanDsn,
+		exchangeName:     queueName,
+		exchangeKind:     ExchangeFanout,
+		queueName:        queueName,
+		consumerTag:      queueName,
+		prefetchCount:    1,
+		stopNeeded:       make(chan struct{}, 1),
+		stopOnce:         &sync.Once{},
+		baseDelay:        5 * time.Second,
+		maxDelay:         10 * time.Minute,
+		maxRetryDuration: 14 * 24 * time.Hour,
+		delayPublisher:   NewDelayPublisher(cleanDsn),
+		exchangeDurable:  true,
+		queueDurable:     true,
+		logger:           zap.Must(zap.NewDevelopment()),
 	}
 
 	for _, option := range options {
@@ -384,13 +392,27 @@ func (c *AbstractConsumer[JobType]) Run() error {
 			if err := handleMsg(msg); err != nil {
 				c.logger.Error("failed to handle message", zap.Error(err), zap.String("body", string(msg.Body)))
 
+				now := time.Now()
 				attempt := getRetryAttempt(msg.Headers) + 1
-				h := headersWithRetryAttempt(msg.Headers, attempt)
-				delayMs := int32(exponentialBackoffDelay(attempt, c.baseDelay, c.maxDelay).Milliseconds())
+				firstFailedAt := getFirstFailedAt(msg.Headers, now)
 
-				err := c.delayPublisher.PublishDelayedJSON(msg.Exchange, msg.RoutingKey, msg.Body, delayMs, h)
-				if err != nil {
-					return errors.Wrap(err, "failed to publish delayed message")
+				if isRetryExpired(firstFailedAt, now, c.maxRetryDuration) {
+					c.logger.Error(
+						"message dropped, retry time is over",
+						zap.String("queue", c.queueName),
+						zap.String("body", string(msg.Body)),
+						zap.Int("attempts", attempt),
+						zap.Time("firstFailedAt", firstFailedAt),
+						zap.String("lastError", err.Error()),
+					)
+				} else {
+					h := headersWithRetry(msg.Headers, attempt, firstFailedAt)
+					delayMs := int32(exponentialBackoffDelay(attempt, c.baseDelay, c.maxDelay).Milliseconds())
+
+					err := c.delayPublisher.PublishDelayedJSON(msg.Exchange, msg.RoutingKey, msg.Body, delayMs, h)
+					if err != nil {
+						return errors.Wrap(err, "failed to publish delayed message")
+					}
 				}
 
 				if err := msg.Ack(false); err != nil {

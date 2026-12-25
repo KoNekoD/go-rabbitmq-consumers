@@ -102,3 +102,18 @@ func main() {
 }
 
 ```
+
+## Retries
+
+When `Handle` returns an error, the message is published again with a delay that grows from 5 seconds to 10 minutes.
+
+Retries stop 14 days after the first failure: the message is acknowledged and the logger gets the error
+`message dropped, retry time is over` with the queue, the body, the number of attempts, the time of the first failure
+and the last error. The limit is checked only after a failed attempt, so a message that waited in the queue for a long
+time is always handled at least once.
+
+`WithMaxRetryDuration` changes the limit, `0` means that retries never stop:
+
+```go
+rmqc.NewAbstractConsumer[ExampleJob](dsn, rmqc.WithMaxRetryDuration[ExampleJob](24*time.Hour))
+```
