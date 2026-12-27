@@ -2,6 +2,9 @@ package rmqc
 
 import (
 	"encoding/json"
+	"math"
+	"time"
+
 	"github.com/pkg/errors"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"go.uber.org/zap"
@@ -32,6 +35,11 @@ type Pusher struct {
 	queueBindKey    string
 	queueBindNoWait bool
 	queueBindArgs   amqp.Table
+
+	/** Connection */
+	channels   int
+	timeout    time.Duration
+	connection *pusherConnection
 
 	logger *zap.Logger
 }
@@ -128,12 +136,27 @@ func WithPusherQueueBindArgs(queueBindArgs amqp.Table) PusherOption {
 	}
 }
 
+// WithPusherChannels sets how many pushes can run at the same time, the others wait
+func WithPusherChannels(channels int) PusherOption {
+	return func(c *Pusher) {
+		c.channels = channels
+	}
+}
+
+// WithPusherTimeout limits the wait for RabbitMQ, 0 means no limit
+func WithPusherTimeout(timeout time.Duration) PusherOption {
+	return func(c *Pusher) {
+		c.timeout = timeout
+	}
+}
+
 func WithPusherLogger(logger *zap.Logger) PusherOption {
 	return func(c *Pusher) {
 		c.logger = logger
 	}
 }
 
+// NewPusher does not connect, the first push does. Copies of a pusher share one connection
 func NewPusher(dsn string, options ...PusherOption) Pusher {
 	cleanDsn, queueName := unwrapQueueFromDSN(dsn)
 
@@ -144,6 +167,8 @@ func NewPusher(dsn string, options ...PusherOption) Pusher {
 		queueName:       queueName,
 		exchangeDurable: true,
 		queueDurable:    true,
+		channels:        8,
+		timeout:         15 * time.Second,
 		logger:          zap.Must(zap.NewDevelopment()),
 	}
 
@@ -151,10 +176,21 @@ func NewPusher(dsn string, options ...PusherOption) Pusher {
 		option(&c)
 	}
 
+	if c.timeout <= 0 {
+		c.timeout = math.MaxInt64
+	}
+
+	c.connection = &pusherConnection{
+		dsn:     c.dsn,
+		declare: c.declare,
+		timeout: c.timeout,
+		logger:  c.logger,
+		slots:   make(chan struct{}, max(c.channels, 1)),
+		idle:    make(chan *pusherChannel, max(c.channels, 1)),
+	}
+
 	return c
 }
-
-const pushManyWindow = 1000
 
 func (c *Pusher) Push(job any) error {
 	return c.PushMany(job)
@@ -165,27 +201,26 @@ func (c *Pusher) PushMany(jobs ...any) error {
 		return nil
 	}
 
-	connection, err := amqp.Dial(c.dsn)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	defer func() {
-		if err := connection.Close(); err != nil {
-			c.logger.Error("failed to close connection", zap.Error(err))
+	bodies := make([][]byte, 0, len(jobs))
+	for i, job := range jobs {
+		body, err := json.Marshal(job)
+		if err != nil {
+			return errors.Wrapf(err, "failed to marshal job %d", i)
 		}
-	}()
 
-	channel, err := connection.Channel()
-	if err != nil {
-		return errors.WithStack(err)
+		bodies = append(bodies, body)
 	}
-	defer func() {
-		if err := channel.Close(); err != nil {
-			c.logger.Error("failed to close channel", zap.Error(err))
-		}
-	}()
 
-	err = channel.ExchangeDeclare(
+	return c.connection.publish(c.exchangeName, c.queueBindKey, bodies)
+}
+
+// Close closes the connection, pushes after it fail with ErrPusherClosed
+func (c *Pusher) Close() error {
+	return c.connection.close()
+}
+
+func (c *Pusher) declare(channel *amqp.Channel) error {
+	err := channel.ExchangeDeclare(
 		c.exchangeName,
 		string(c.exchangeKind),
 		c.exchangeDurable,
@@ -217,37 +252,6 @@ func (c *Pusher) PushMany(jobs ...any) error {
 		c.queueBindNoWait,
 		c.queueBindArgs,
 	)
-	if err != nil {
-		return errors.WithStack(err)
-	}
 
-	publisher, err := newConfirmedPublisher(channel, min(len(jobs), pushManyWindow))
-	if err != nil {
-		return errors.WithStack(err)
-	}
-
-	sent := 0
-
-	for i, job := range jobs {
-		body, err := json.Marshal(job)
-		if err != nil {
-			return errors.Wrapf(err, "failed to marshal job %d", i)
-		}
-
-		if err = publisher.send(body, c.exchangeName, c.queueBindKey, nil); err != nil {
-			return errors.Wrapf(err, "failed to publish job %d", i)
-		}
-
-		sent++
-
-		if sent == publisher.window || i == len(jobs)-1 {
-			if err = publisher.wait(sent); err != nil {
-				return errors.Wrapf(err, "failed to publish jobs %d-%d", i-sent+1, i)
-			}
-
-			sent = 0
-		}
-	}
-
-	return nil
+	return errors.WithStack(err)
 }

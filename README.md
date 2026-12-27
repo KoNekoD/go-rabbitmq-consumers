@@ -44,7 +44,7 @@ func (p *ExampleJobPublisher) Publish(id int) error {
 	return nil
 }
 
-// PublishMany pushes all jobs over one connection, which is much faster than Push in a loop
+// PublishMany waits for the confirmations of all jobs at once, which is much faster than Push in a loop
 func (p *ExampleJobPublisher) PublishMany(ids []int) error {
 	jobs := make([]any, 0, len(ids))
 	for _, id := range ids {
@@ -102,6 +102,19 @@ func main() {
 }
 
 ```
+
+## Publishing
+
+Create one pusher per queue and keep it: it connects on the first push and uses the same connection for the next ones.
+A pusher is safe for concurrent use and its copies share the connection.
+
+A push returns `nil` only after RabbitMQ has confirmed the jobs. When a kept connection turns out to be dead, the jobs
+that were not confirmed are published once more over a new one, so after a restart of RabbitMQ a job can come twice.
+
+- `WithPusherTimeout` limits the wait for RabbitMQ, 15 seconds by default, `0` means no limit. After it the push fails
+  with `ErrPusherTimeout`, for example when RabbitMQ is out of memory or disk space
+- `WithPusherChannels` sets how many pushes can run at the same time, 8 by default, the others wait
+- `Close` closes the connection, pushes after it fail with `ErrPusherClosed`
 
 ## Retries
 
